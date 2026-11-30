@@ -10,16 +10,14 @@
 
 
 /* ---------------------- CONFIGURATION ------------------------- */
-#define MQTT_CLIENT_ID     "stm32_car1"
+#define MQTT_CLIENT_ID     "Smart City"
 #define MQTT_BROKER_PORT   1883
 #define MQTT_KEEPALIVE_S   60          /* send a PINGREQ when idle for 60 s */
 #define TOPIC_STATUS       "car/status"
 
-#define LED_MQTT_PORT      GPIOD
-#define LED_MQTT_PIN       GPIO_PIN_12 /* green = MQTT session up */
 
 
-static mqtt_client_t *s_client = NULL;
+static mqtt_client_t *s_client = NULL;  // Dynamic allocation
 
 /* ---------------------- CALLBACK (tcpip_thread) ------------------------ */
 static void mqtt_conn_cb(mqtt_client_t *client, void *arg,

@@ -23,10 +23,10 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "ksz8081.h"
-#include "app_mqtt.h"
+#include "ksz8081.h"     /* PHY driver: link detection, speed/duplex */
+#include "app_mqtt.h"    /* MQTT client: connect, publish */
+#include "fake_gps.h"    /* simulated GPS: route through Gothenburg */
 #include <stdio.h>       /* snprintf */
-
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,6 +36,20 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+/* Smart City object definition */
+#define OBJ_ID          "car-001"
+#define OBJ_TYPE        "vehicle"
+#define OBJ_NAME        "Hitachi Test Car"
+/* String-literal concatenation: becomes "smartcity/objects/car-001/location" */
+#define TOPIC_LOCATION  "smartcity/objects/" OBJ_ID "/location"
+#define TOPIC_TELEMETRY "car/telemetry"
+
+/* Main loop timing: 1 tick = 200 ms */
+#define LOOP_PERIOD_MS        200U
+#define MQTT_RETRY_TICKS       25U   /* 5 s between connect attempts */
+#define TELEMETRY_EVERY_TICKS   5U   /* 1 s */
+#define LOCATION_EVERY_TICKS   10U   /* 2 s */
 
 /* USER CODE END PD */
 
@@ -55,9 +69,9 @@ const osThreadAttr_t defaultTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* USER CODE BEGIN PV */
-extern ETH_HandleTypeDef heth;        /* ethernetif.c */
-extern struct netif gnetif;           /* lwip.c       */
-static volatile int boot_stage = 0;   /* 0 = saat ayari, 1 = Ethernet kurulumu */
+extern ETH_HandleTypeDef heth;        /* defined in ethernetif.c */
+extern struct netif gnetif;           /* defined in lwip.c       */
+static volatile int boot_stage = 0;   /* 0 = clock setup, 1 = Ethernet setup (for Error_Handler LEDs) */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -72,19 +86,34 @@ static void StatusLed_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/*
-void USART3_UART_SendString(char *str){
-	HAL_UART_Transmit(&huart3, (uint8_t*) str, strlen(str), HAL_MAX_DELAY);
 
+/* Write a micro-degree value as text, e.g. 57697000 -> "57.697000".
+ * Works for negative values too (e.g. -33500000 -> "-33.500000").
+ * Integer math is used because newlib-nano's printf has no %f by default. */
+static int FormatE6(char *buf, size_t size, int32_t v)
+{
+  const char *sign = (v < 0) ? "-" : "";
+  uint32_t a = (v < 0) ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
+  return snprintf(buf, size, "%s%lu.%06lu", sign,
+                  (unsigned long)(a / 1000000U), (unsigned long)(a % 1000000U));
 }
 
-void mqtt_publish(char *topic, char *message)
+/* Build the location payload defined by the assignment:
+ * {"id":"car-001","type":"vehicle","name":"Hitachi Test Car","latitude":..,"longitude":..} */
+static void BuildLocationJson(char *buf, size_t size, const GeoPoint *p)
 {
-	char buffer [100];
-	sprintf(buffer, "AT+QMTPUB=1,1,1,0,\"%s\",%d,\"%s\"\n\r", topic, strlen(message), message);
-	USART3_UART_SendString(buffer);
+  char lat[16];
+  char lon[16];
 
-} */
+  FormatE6(lat, sizeof(lat), p->lat_e6);
+  FormatE6(lon, sizeof(lon), p->lon_e6);
+
+  snprintf(buf, size,
+           "{\"id\":\"%s\",\"type\":\"%s\",\"name\":\"%s\","
+           "\"latitude\":%s,\"longitude\":%s}",
+           OBJ_ID, OBJ_TYPE, OBJ_NAME, lat, lon);
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -111,8 +140,8 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-  StatusLed_Init();                                      /* LED'ler her seyden once */
-  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_13, GPIO_PIN_SET);   /* TURUNCU: saat ayari tamam */
+  StatusLed_Init();                                      /* LEDs first, so they can show errors */
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_13, GPIO_PIN_SET);   /* orange: clock setup done */
   boot_stage = 1;
   /* USER CODE END SysInit */
 
@@ -272,7 +301,7 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-/* Discovery LED'leri: PD12 yesil, PD13 turuncu, PD14 kirmizi, PD15 mavi */
+/* Discovery board LEDs: PD12 green, PD13 orange, PD14 red, PD15 blue */
 static void StatusLed_Init(void)
 {
   __HAL_RCC_GPIOD_CLK_ENABLE();
@@ -288,6 +317,8 @@ static void StatusLed_Init(void)
 /* USER CODE BEGIN Header_StartDefaultTask */
 /**
   * @brief  Function implementing the defaultTask thread.
+  *         Supervises the Ethernet link and the MQTT connection, and
+  *         publishes telemetry (1 s) and the fake GPS location (2 s).
   * @param  argument: Not used
   * @retval None
   */
@@ -303,7 +334,7 @@ void StartDefaultTask(void *argument)
 
   uint32_t tick = 0;          /* loop counter, 1 tick = 200 ms */
   uint32_t mqtt_retry = 0;    /* ticks to wait before the next connect attempt */
-  char payload[64];           /* telemetry JSON buffer */
+  char payload[160];          /* JSON buffer (the location JSON is ~125 chars) */
 
   for (;;)
   {
@@ -318,27 +349,36 @@ void StartDefaultTask(void *argument)
     if (KSZ8081_IsLinkUp() && !AppMqtt_IsConnected()) {
       if (mqtt_retry == 0U) {
         AppMqtt_Start();
-        mqtt_retry = 25U;                       /* 25 x 200 ms = 5 s back-off */
+        mqtt_retry = MQTT_RETRY_TICKS;
       } else {
         mqtt_retry--;
       }
     }
 
-    /* 3) Telemetry: once per second (every 5th tick). */
-    if (((tick % 5U) == 0U) && AppMqtt_IsConnected()) {
+    /* 3) Telemetry: once per second. */
+    if (((tick % TELEMETRY_EVERY_TICKS) == 0U) && AppMqtt_IsConnected()) {
       /* snprintf never writes past the buffer (sprintf could overflow it). */
       snprintf(payload, sizeof(payload),
-               "{\"id\":\"car1\",\"uptime\":%lu}",
-               (unsigned long)(HAL_GetTick() / 1000U));
-      (void)AppMqtt_Publish("car/telemetry", payload);
+               "{\"id\":\"%s\",\"uptime\":%lu}",
+               OBJ_ID, (unsigned long)(HAL_GetTick() / 1000U));
+      (void)AppMqtt_Publish(TOPIC_TELEMETRY, payload);
     }
 
-    /* 4) Heartbeat: orange toggles every 400 ms while this task is alive. */
+    /* 4) Location: every 2 s, publish the next fake GPS point. */
+    if (((tick % LOCATION_EVERY_TICKS) == 0U) && AppMqtt_IsConnected()) {
+      GeoPoint fix;
+      if (FakeGps_GetFix(&fix) == 0) {
+        BuildLocationJson(payload, sizeof(payload), &fix);
+        (void)AppMqtt_Publish(TOPIC_LOCATION, payload);
+      }
+    }
+
+    /* 5) Heartbeat: orange toggles every 400 ms while this task is alive. */
     if ((tick % 2U) == 0U) {
       HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_13);
     }
 
-    osDelay(200);                               /* give CPU time to other tasks */
+    osDelay(LOOP_PERIOD_MS);                    /* give CPU time to other tasks */
   }
   /* USER CODE END 5 */
 }
@@ -350,8 +390,8 @@ void StartDefaultTask(void *argument)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
-  /* KIRMIZI = hata; + MAVI = hata Ethernet kurulumunda; YESIL korunur */
+  /* Red = error; red + blue = error during Ethernet setup. Green is kept as it was.
+   * Registers are written directly, because HAL may be in a bad state here. */
   __HAL_RCC_GPIOD_CLK_ENABLE();
   GPIOD->MODER = (GPIOD->MODER & ~(0xFFU << 24)) | (0x55U << 24);
   GPIOD->ODR   = (GPIOD->ODR & ~(0xEU << 12)) | (1U << 14) | ((boot_stage == 1) ? (1U << 15) : 0U);
